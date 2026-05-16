@@ -1,8 +1,8 @@
 import collections
 import contextlib
 import json
-import threading
 import uuid
+from contextvars import ContextVar
 from typing import Any, Dict, Tuple, Union
 
 from asgiref.sync import sync_to_async
@@ -18,7 +18,7 @@ else:
     raise AssertionError
 
 
-_tracker = threading.local()
+_tracker: ContextVar = ContextVar("pghistory_tracker", default=None)
 
 
 Context = collections.namedtuple("Context", ["id", "metadata"])
@@ -109,9 +109,10 @@ def _inject_history_context(
     if _can_inject_variable(context["cursor"], sql):
         # Metadata is stored as a serialized JSON string with escaped
         # single quotes
-        serialized_metadata = json.dumps(_tracker.value.metadata, cls=config.json_encoder())
+        current = _tracker.get()
+        serialized_metadata = json.dumps(current.metadata, cls=config.json_encoder())
         context_params = {
-            "pghistory__context_id": str(_tracker.value.id),
+            "pghistory__context_id": str(current.id),
             "pghistory__context_metadata": serialized_metadata,
         }
 
@@ -186,25 +187,44 @@ class context(contextlib.ContextDecorator):
     def __init__(self, **metadata: Any):
         self.metadata = metadata
         self._pre_execute_hook = None
+        self._token = None
 
-        if hasattr(_tracker, "value"):
-            _tracker.value.metadata.update(**self.metadata)
+        current = _tracker.get()
+        if current is not None:
+            current.metadata.update(**self.metadata)
 
     def __enter__(self):
-        if not hasattr(_tracker, "value"):
+        if _tracker.get() is None:
             self._pre_execute_hook = connection.execute_wrapper(_inject_history_context)
             self._pre_execute_hook.__enter__()
-            _tracker.value = Context(id=uuid.uuid4(), metadata=self.metadata)
+            self._token = _tracker.set(Context(id=uuid.uuid4(), metadata=self.metadata))
 
-        return _tracker.value
+        return _tracker.get()
 
     async def __aenter__(self):
-        return await sync_to_async(self.__enter__)()
+        # Mutate the ContextVar directly in the caller's task so it propagates
+        # to subsequent sync_to_async calls. Run the wrapper registration on
+        # the sync executor thread so it lands on the connection async ORM
+        # calls will use.
+        if _tracker.get() is None:
+            await sync_to_async(self._enter_execute_hook)()
+            self._token = _tracker.set(Context(id=uuid.uuid4(), metadata=self.metadata))
+        return _tracker.get()
+
+    def _enter_execute_hook(self):
+        self._pre_execute_hook = connection.execute_wrapper(_inject_history_context)
+        self._pre_execute_hook.__enter__()
 
     def __exit__(self, *exc):
         if self._pre_execute_hook:
-            delattr(_tracker, "value")
+            _tracker.reset(self._token)
             self._pre_execute_hook.__exit__(*exc)
+            self._pre_execute_hook = None
+            self._token = None
 
     async def __aexit__(self, *exc):
-        return await sync_to_async(self.__exit__)(*exc)
+        if self._pre_execute_hook:
+            _tracker.reset(self._token)
+            await sync_to_async(self._pre_execute_hook.__exit__)(*exc)
+            self._pre_execute_hook = None
+            self._token = None

@@ -257,7 +257,7 @@ def test_create_event_denormed_context():
 
         event = pghistory.create_event(dc, label="insert")
         assert dc.event_no_id.count() == 2
-        assert event.pgh_context_id == pghistory.runtime._tracker.value.id
+        assert event.pgh_context_id == pghistory.runtime._tracker.get().id
         assert event.pgh_context == {"user": user.id}
 
     event = pghistory.create_event(dc, label="snapshot_no_id_update")

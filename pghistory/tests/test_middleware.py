@@ -32,7 +32,7 @@ def test_middleware(rf):
     """
 
     def get_response(request):
-        return getattr(pghistory.runtime._tracker, "value", None)
+        return pghistory.runtime._tracker.get()
 
     # A GET request will initiate the tracker
     resp = pghistory.middleware.HistoryMiddleware(get_response)(rf.get("/get/url/"))

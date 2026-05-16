@@ -645,11 +645,12 @@ def create_event(obj: models.Model, *, label: str, using: str = "default") -> mo
     if hasattr(event_model, "pgh_context") and isinstance(
         event_model.pgh_context.field, utils.JSONField
     ):
-        if hasattr(runtime._tracker, "value"):
-            event_model_kwargs["pgh_context"] = runtime._tracker.value.metadata
+        current = runtime._tracker.get()
+        if current is not None:
+            event_model_kwargs["pgh_context"] = current.metadata
 
             if hasattr(event_model, "pgh_context_id"):
-                event_model_kwargs["pgh_context_id"] = runtime._tracker.value.id
+                event_model_kwargs["pgh_context_id"] = current.id
 
         return event_model.objects.create(**event_model_kwargs)
     else:
