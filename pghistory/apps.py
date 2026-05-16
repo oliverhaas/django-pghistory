@@ -1,7 +1,15 @@
 import django.apps
+from django.db import connections
+from django.db.backends.signals import connection_created
 from django.db.models.signals import class_prepared, post_migrate
 
 from pghistory import config
+from pghistory.runtime import _inject_history_context
+
+
+def _install_wrapper(connection, **kwargs):
+    if _inject_history_context not in connection.execute_wrappers:
+        connection.execute_wrappers.append(_inject_history_context)
 
 
 def pgh_setup(sender, **kwargs):
@@ -33,3 +41,7 @@ class PGHistoryConfig(django.apps.AppConfig):
         from pghistory import checks  # noqa
 
         post_migrate.connect(install_on_migrate, sender=self)
+
+        connection_created.connect(_install_wrapper)
+        for alias in connections:
+            _install_wrapper(connections[alias])
