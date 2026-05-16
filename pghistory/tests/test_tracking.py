@@ -320,3 +320,38 @@ async def test_asyncio_to_thread_propagates_context():
     await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
     await test_models.BigAutoFieldModel.objects.all().adelete()
     await pghistory.models.Context.objects.all().adelete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_cancellation_does_not_leak_context():
+    """A task cancelled inside pghistory.context must not leak its context
+    state to subsequent tasks running on the same executor thread.
+    """
+    cancel_started = asyncio.Event()
+
+    async def cancelled_handler():
+        async with pghistory.context(label="leaky"):
+            cancel_started.set()
+            await asyncio.sleep(10)
+
+    task = asyncio.create_task(cancelled_handler())
+    await cancel_started.wait()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    async def no_context_handler():
+        await test_models.BigAutoFieldModel.objects.acreate()
+
+    await no_context_handler()
+
+    obj = await test_models.BigAutoFieldModel.objects.aget()
+    event = await test_models.BigAutoFieldModel.pgh_event_model.objects.aget(pgh_obj_id=obj.id)
+    assert event.pgh_context_id is None
+
+    await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
+    await test_models.BigAutoFieldModel.objects.all().adelete()
+    await pghistory.models.Context.objects.all().adelete()
