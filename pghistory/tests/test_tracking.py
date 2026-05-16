@@ -1,3 +1,5 @@
+import asyncio
+
 import ddf
 import pytest
 from django.db import connection
@@ -238,3 +240,27 @@ def test_nested_tracking(mocker, event_model):
                 "id": m.id,
             },
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_concurrent_async_contexts():
+    """Two concurrent async tasks each opening their own pghistory.context
+    must produce two independent Contexts with disjoint metadata.
+    """
+
+    async def handler(label):
+        async with pghistory.context(label=label):
+            await test_models.BigAutoFieldModel.objects.acreate()
+
+    await asyncio.gather(handler("a"), handler("b"))
+
+    contexts = [
+        c
+        async for c in pghistory.models.Context.objects.order_by("metadata__label").all()
+    ]
+    assert [c.metadata for c in contexts] == [{"label": "a"}, {"label": "b"}]
+
+    await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
+    await test_models.BigAutoFieldModel.objects.all().adelete()
+    await pghistory.models.Context.objects.all().adelete()
