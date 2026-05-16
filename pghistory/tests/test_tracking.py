@@ -2,6 +2,7 @@ import asyncio
 
 import ddf
 import pytest
+from asgiref.sync import sync_to_async
 from django.db import connection
 
 import pghistory.models
@@ -260,6 +261,61 @@ async def test_concurrent_async_contexts():
         async for c in pghistory.models.Context.objects.order_by("metadata__label").all()
     ]
     assert [c.metadata for c in contexts] == [{"label": "a"}, {"label": "b"}]
+
+    await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
+    await test_models.BigAutoFieldModel.objects.all().adelete()
+    await pghistory.models.Context.objects.all().adelete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_thread_sensitive_false_propagates_context():
+    """sync_to_async(thread_sensitive=False) must still inject pgh context.
+
+    A user-supplied sync callable dispatched to a non-shared worker thread
+    runs against a different connection than the async caller's, so the
+    execute_wrapper must be present there too.
+    """
+
+    def create():
+        return test_models.BigAutoFieldModel.objects.create()
+
+    async with pghistory.context(label="non_sensitive"):
+        await sync_to_async(create, thread_sensitive=False)()
+
+    obj = await test_models.BigAutoFieldModel.objects.aget()
+    event = await test_models.BigAutoFieldModel.pgh_event_model.objects.select_related(
+        "pgh_context"
+    ).aget(pgh_obj_id=obj.id)
+    assert event.pgh_context is not None
+    assert event.pgh_context.metadata == {"label": "non_sensitive"}
+
+    await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
+    await test_models.BigAutoFieldModel.objects.all().adelete()
+    await pghistory.models.Context.objects.all().adelete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_asyncio_to_thread_propagates_context():
+    """asyncio.to_thread must still inject pgh context.
+
+    Same root cause as thread_sensitive=False: the worker runs on a fresh
+    thread with its own DB connection.
+    """
+
+    def create():
+        return test_models.BigAutoFieldModel.objects.create()
+
+    async with pghistory.context(label="to_thread"):
+        await asyncio.to_thread(create)
+
+    obj = await test_models.BigAutoFieldModel.objects.aget()
+    event = await test_models.BigAutoFieldModel.pgh_event_model.objects.select_related(
+        "pgh_context"
+    ).aget(pgh_obj_id=obj.id)
+    assert event.pgh_context is not None
+    assert event.pgh_context.metadata == {"label": "to_thread"}
 
     await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
     await test_models.BigAutoFieldModel.objects.all().adelete()
