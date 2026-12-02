@@ -1,12 +1,9 @@
 import collections
 import contextlib
 import json
-import threading
 import uuid
+from contextvars import ContextVar
 from typing import Any, Dict, Tuple, Union
-
-from asgiref.sync import sync_to_async
-from django.db import connection
 
 from pghistory import config, utils
 
@@ -18,7 +15,7 @@ else:
     raise AssertionError
 
 
-_tracker = threading.local()
+_tracker: ContextVar = ContextVar("pghistory_tracker", default=None)
 
 
 Context = collections.namedtuple("Context", ["id", "metadata"])
@@ -102,6 +99,12 @@ def _execute_wrapper(execute_result):
 def _inject_history_context(
     execute, sql: Union[str, bytes], params: Union[Dict[str, Any], Tuple[Any, ...]], many, context
 ):
+    current = _tracker.get()
+    if current is None:
+        # The wrapper is installed on every connection, so queries outside
+        # pghistory.context must pass through untouched
+        return execute(sql, params, many, context)
+
     is_bytes = isinstance(sql, bytes)
     sql = sql.decode() if is_bytes else sql
     inject_vars = ""
@@ -109,9 +112,9 @@ def _inject_history_context(
     if _can_inject_variable(context["cursor"], sql):
         # Metadata is stored as a serialized JSON string with escaped
         # single quotes
-        serialized_metadata = json.dumps(_tracker.value.metadata, cls=config.json_encoder())
+        serialized_metadata = json.dumps(current.metadata, cls=config.json_encoder())
         context_params = {
-            "pghistory__context_id": str(_tracker.value.id),
+            "pghistory__context_id": str(current.id),
             "pghistory__context_metadata": serialized_metadata,
         }
 
@@ -185,26 +188,24 @@ class context(contextlib.ContextDecorator):
 
     def __init__(self, **metadata: Any):
         self.metadata = metadata
-        self._pre_execute_hook = None
+        self._token = None
 
-        if hasattr(_tracker, "value"):
-            _tracker.value.metadata.update(**self.metadata)
+        current = _tracker.get()
+        if current is not None:
+            current.metadata.update(**self.metadata)
 
     def __enter__(self):
-        if not hasattr(_tracker, "value"):
-            self._pre_execute_hook = connection.execute_wrapper(_inject_history_context)
-            self._pre_execute_hook.__enter__()
-            _tracker.value = Context(id=uuid.uuid4(), metadata=self.metadata)
-
-        return _tracker.value
+        if _tracker.get() is None:
+            self._token = _tracker.set(Context(id=uuid.uuid4(), metadata=self.metadata))
+        return _tracker.get()
 
     async def __aenter__(self):
-        return await sync_to_async(self.__enter__)()
+        return self.__enter__()
 
     def __exit__(self, *exc):
-        if self._pre_execute_hook:
-            delattr(_tracker, "value")
-            self._pre_execute_hook.__exit__(*exc)
+        if self._token is not None:
+            _tracker.reset(self._token)
+            self._token = None
 
     async def __aexit__(self, *exc):
-        return await sync_to_async(self.__exit__)(*exc)
+        return self.__exit__(*exc)
