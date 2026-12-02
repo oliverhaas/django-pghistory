@@ -257,8 +257,7 @@ async def test_concurrent_async_contexts():
     await asyncio.gather(handler("a"), handler("b"))
 
     contexts = [
-        c
-        async for c in pghistory.models.Context.objects.order_by("metadata__label").all()
+        c async for c in pghistory.models.Context.objects.order_by("metadata__label").all()
     ]
     assert [c.metadata for c in contexts] == [{"label": "a"}, {"label": "b"}]
 
