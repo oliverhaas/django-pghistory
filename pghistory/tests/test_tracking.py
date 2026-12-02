@@ -1,12 +1,21 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 import ddf
+import pgtrigger
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import connection
+from django.db.utils import ConnectionHandler
 
 import pghistory.models
 import pghistory.tests.models as test_models
+from pghistory import utils
+
+if utils.psycopg_maj_version == 2:
+    from psycopg2 import sql as psycopg_sql
+else:
+    from psycopg import sql as psycopg_sql
 
 
 @pytest.mark.asyncio
@@ -354,3 +363,68 @@ async def test_cancellation_does_not_leak_context():
     await test_models.BigAutoFieldModel.pgh_event_model.objects.all().adelete()
     await test_models.BigAutoFieldModel.objects.all().adelete()
     await pghistory.models.Context.objects.all().adelete()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("SELECT 1; SELECT 2", id="multi_statement"),
+        pytest.param(psycopg_sql.SQL("SELECT {}").format(psycopg_sql.Literal(1)), id="composed"),
+    ],
+)
+def test_queries_outside_context_are_untouched(sql):
+    """The execute wrapper is installed on every connection, so outside of
+    pghistory.context a query must behave as it does on the raw driver.
+    """
+    connection.ensure_connection()
+    with connection.connection.cursor() as raw_cursor:
+        raw_cursor.execute(sql)
+        expected = raw_cursor.fetchone()
+
+    with connection.cursor() as cursor:
+        cursor.execute(sql)
+        assert cursor.fetchone() == expected
+
+
+@pytest.mark.django_db
+def test_context_ignores_non_postgres_connections():
+    """Writes to a non-Postgres database inside pghistory.context must work.
+    The context SQL is Postgres-only and must not reach other vendors.
+    """
+    sqlite = ConnectionHandler(
+        {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
+    )["default"]
+    try:
+        with sqlite.cursor() as cursor:
+            cursor.execute("CREATE TABLE item (value int)")
+            with pghistory.context(label="sqlite"):
+                cursor.execute("INSERT INTO item VALUES (1)")
+            cursor.execute("SELECT value FROM item")
+            assert cursor.fetchone() == (1,)
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_context_tracked_when_pgtrigger_wrapper_installed_first():
+    """In a fresh thread pgtrigger.ignore registers its wrapper before the connection
+    opens. pghistory must still see the statement, not pgtrigger's prepended SELECT.
+    """
+
+    def create():
+        try:
+            with pgtrigger.ignore("tests.BigAutoFieldModel:update_update"):
+                with pghistory.context(label="ignore"):
+                    return test_models.BigAutoFieldModel.objects.create()
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        obj = executor.submit(create).result()
+
+    event = test_models.BigAutoFieldModel.pgh_event_model.objects.select_related(
+        "pgh_context"
+    ).get(pgh_obj_id=obj.id)
+    assert event.pgh_context is not None
+    assert event.pgh_context.metadata == {"label": "ignore"}

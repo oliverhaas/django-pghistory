@@ -99,12 +99,17 @@ def _execute_wrapper(execute_result):
 def _inject_history_context(
     execute, sql: Union[str, bytes], params: Union[Dict[str, Any], Tuple[Any, ...]], many, context
 ):
+    current = _tracker.get()
+    if current is None:
+        # The wrapper is installed on every connection, so queries outside
+        # pghistory.context must pass through untouched
+        return execute(sql, params, many, context)
+
     is_bytes = isinstance(sql, bytes)
     sql = sql.decode() if is_bytes else sql
     inject_vars = ""
 
-    current = _tracker.get()
-    if current is not None and _can_inject_variable(context["cursor"], sql):
+    if _can_inject_variable(context["cursor"], sql):
         # Metadata is stored as a serialized JSON string with escaped
         # single quotes
         serialized_metadata = json.dumps(current.metadata, cls=config.json_encoder())

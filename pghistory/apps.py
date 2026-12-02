@@ -8,8 +8,13 @@ from pghistory.runtime import _inject_history_context
 
 
 def _install_wrapper(connection, **kwargs):
-    if _inject_history_context not in connection.execute_wrappers:
-        connection.execute_wrappers.append(_inject_history_context)
+    # The injected SQL is Postgres-only. Insert first so this wrapper sees the
+    # original statement before others (e.g. pgtrigger.ignore) prepend a SELECT
+    if (
+        connection.vendor == "postgresql"
+        and _inject_history_context not in connection.execute_wrappers
+    ):
+        connection.execute_wrappers.insert(0, _inject_history_context)
 
 
 def pgh_setup(sender, **kwargs):
